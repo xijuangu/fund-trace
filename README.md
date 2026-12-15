@@ -64,6 +64,8 @@ go build -o fund-trace .
 
 首次运行时若没有 `config.yaml`，会自动生成一份包含 13 只默认基金的配置文件。`fund-trace.db` 也会同时创建在当前目录。
 
+`config.yaml` 是本地配置，不纳入版本控制；仓库里的 `config.yaml.example` 列出了全部可配字段（含注释），需要时对照修改即可。
+
 ## CLI 命令参考
 
 ### `fund-trace`（默认）
