@@ -26,13 +26,14 @@ func RenderAssetTable(rows []AssetRow, trendHistory map[string][]float64, cursor
 		mktW     = 4
 		codeW    = 8
 		valueW   = 10
-		changeW  = 10
+		estW     = 10
+		indexW   = 10
 		trendW   = 10
-		updatedW = 8
-		gaps     = 16 // 8 gaps × 2 spaces
+		updatedW = 10
+		gaps     = 18 // 9 gaps × 2 spaces
 	)
 	const nameMin = 8
-	fixedW := rowNumW + typeW + mktW + codeW + valueW + changeW + trendW + updatedW + gaps
+	fixedW := rowNumW + typeW + mktW + codeW + valueW + estW + indexW + trendW + updatedW + gaps
 	nameW := max(nameMin, termWidth-fixedW)
 
 	// ------ Header ------
@@ -42,8 +43,9 @@ func RenderAssetTable(rows []AssetRow, trendHistory map[string][]float64, cursor
 			padRight("Mkt.", mktW) + "  " +
 			padRight("Code", codeW) + "  " +
 			padRight("Name", nameW) + "  " +
-			padRight("Price/NAV", valueW) + "  " +
-			padRight("Change%", changeW) + "  " +
+			padRight("NAV/Price", valueW) + "  " +
+			padRight("估算%", estW) + "  " +
+			padRight("指数%", indexW) + "  " +
 			padRight("Trend", trendW) + "  " +
 			padRight("Updated", updatedW),
 	))
@@ -69,18 +71,12 @@ func RenderAssetTable(rows []AssetRow, trendHistory map[string][]float64, cursor
 		name := truncateByWidth(r.Name, nameW)
 
 		var valueStr string
-		isAvailable := r.Available
-		if !isAvailable {
+		if !r.Available {
 			valueStr = "—"
 		} else if r.Kind == model.AssetKindStock {
 			valueStr = fmt.Sprintf("%.2f", r.Value)
 		} else {
 			valueStr = fmt.Sprintf("%.4f", r.Value)
-		}
-
-		changeStr := "—"
-		if isAvailable {
-			changeStr = changeCell(r.ChangePct, r.Derived, r.Uncertain)
 		}
 
 		trendStr := "—"
@@ -98,9 +94,10 @@ func RenderAssetTable(rows []AssetRow, trendHistory map[string][]float64, cursor
 			padRight(r.Code, codeW) + "  " +
 			padRight(name, nameW) + "  " +
 			padRight(valueStr, valueW) + "  " +
-			padRight(changeStr, changeW) + "  " +
+			padRight(estimateCell(r), estW) + "  " +
+			padRight(indexCell(r), indexW) + "  " +
 			padRight(trendStr, trendW) + "  " +
-			padRight(shortUpdateTime(r.UpdateTime), updatedW)
+			padRight(updatedCell(r), updatedW)
 
 		if i == cursor {
 			row = CursorStyle.Render(row)
@@ -124,15 +121,56 @@ func renderSparkline(history []float64, width int) string {
 	return sb.String()
 }
 
-// changeCell renders a change percent, flagging values that were rebuilt from
-// the benchmark index ("~") or whose upstream sources disagree ("?").
-func changeCell(pct float64, derived, uncertain bool) string {
-	s := RenderChange(pct)
-	if derived {
-		s = "~" + s
+// estimateCell renders the intraday change. Stocks show their real-time move;
+// funds show the index-derived estimate, flagged when the benchmark is only a
+// loose proxy or absent altogether.
+func estimateCell(r AssetRow) string {
+	if r.Kind == model.AssetKindStock {
+		if !r.Available {
+			return ZeroStyle.Render("—")
+		}
+		return RenderChange(r.ChangePct)
 	}
-	if uncertain {
-		s += "?"
+	if !r.Available {
+		return ZeroStyle.Render("—")
+	}
+
+	switch {
+	case r.HasEstimate && r.WeakEstimate:
+		return "≈" + RenderChange(r.EstChangePct)
+	case r.HasEstimate:
+		return RenderChange(r.EstChangePct)
+	case r.NoBenchmark:
+		return ZeroStyle.Render("无基准")
+	default:
+		return ZeroStyle.Render("—")
+	}
+}
+
+// indexCell renders the benchmark index's own intraday move, which is what the
+// fund estimate is derived from. Stocks have no benchmark.
+func indexCell(r AssetRow) string {
+	if r.Kind != model.AssetKindFund || !r.Available || !r.HasEstimate {
+		return ZeroStyle.Render("—")
+	}
+	return RenderChange(r.IndexChangePct)
+}
+
+// updatedCell shows when the number in the row was actually produced: the
+// index quote time for funds with an estimate, the NAV date otherwise.
+func updatedCell(r AssetRow) string {
+	raw := r.UpdateTime
+	if r.Kind == model.AssetKindFund {
+		if r.HasEstimate {
+			raw = r.IndexTime
+		} else {
+			raw = r.NAVDate
+		}
+	}
+
+	s := shortUpdateTime(raw)
+	if r.Kind == model.AssetKindFund && r.IndexStale {
+		return ZeroStyle.Render(s)
 	}
 	return s
 }
@@ -148,82 +186,6 @@ func shortUpdateTime(updateTime string) string {
 		return s[i+1:]
 	}
 	return s
-}
-
-// RenderFundTable renders a colored table of real-time fund data.
-// navHistory is optional: if non-nil, the Trend column shows sparklines
-// using the historical NAV values for each fund.
-func RenderFundTable(funds []model.RealTimeFund, navHistory map[string][]float64, cursor int, termWidth int) string {
-	if len(funds) == 0 {
-		return LoadingStyle.Render("  Loading fund data...")
-	}
-
-	var sb strings.Builder
-
-	// Column widths (in terminal display columns, CJK-aware).
-	const (
-		codeW    = 8
-		navW     = 10
-		changeW  = 12
-		trendW   = 10
-		updatedW = 8
-		gaps     = 10 // 5 gaps × 2 spaces
-	)
-	const nameMin = 8
-	fixedW := codeW + navW + changeW + trendW + updatedW + gaps
-	nameW := max(nameMin, termWidth-fixedW)
-
-	// ------ Header ------
-	sb.WriteString(HeaderStyle.Render(
-		padRight("Code", codeW) + "  " +
-			padRight("Name", nameW) + "  " +
-			padRight("NAV", navW) + "  " +
-			padRight("Change %", changeW) + "  " +
-			padRight("Trend", trendW) + "  " +
-			padRight("Updated", updatedW),
-	))
-	sb.WriteString("\n")
-
-	// Separator.
-	sepLen := fixedW + nameW
-	sb.WriteString(strings.Repeat("─", sepLen))
-	sb.WriteString("\n")
-
-	// ------ Rows ------
-	for i, f := range funds {
-		name := truncateByWidth(f.Name, nameW)
-
-		navStr := fmt.Sprintf("%.4f", f.EstimatedNAV)
-		if !f.Available {
-			navStr = "—"
-		}
-
-		changeStr := "—"
-		if f.Available {
-			changeStr = changeCell(f.DailyChangePct, f.Derived, f.Uncertain)
-		}
-
-		trendStr := "—"
-		if navHistory != nil {
-			if history, ok := navHistory[f.Code]; ok {
-				trendStr = renderSparkline(history, trendW)
-			}
-		}
-
-		row := padRight(f.Code, codeW) + "  " +
-			padRight(name, nameW) + "  " +
-			padRight(navStr, navW) + "  " +
-			padRight(changeStr, changeW) + "  " +
-			padRight(trendStr, trendW) + "  " +
-			padRight(shortUpdateTime(f.UpdateTime), updatedW)
-
-		if i == cursor {
-			row = CursorStyle.Render(row)
-		}
-		sb.WriteString(row + "\n")
-	}
-
-	return sb.String()
 }
 
 // displayWidth returns the number of terminal columns a string occupies.

@@ -33,7 +33,10 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	return c.http.Do(req)
 }
 
-// DoWithRetry performs the request with up to maxRetries on transient errors
+// DoWithRetry performs the request with up to maxRetries on transient errors.
+// Only 2xx is a success: an upstream that answers 403 or 404 with a body must
+// not be mistaken for a payload, otherwise a blocked endpoint silently yields
+// "no data" instead of an error.
 func (c *Client) DoWithRetry(req *http.Request, maxRetries int) (*http.Response, error) {
 	var lastErr error
 	for i := 0; i <= maxRetries; i++ {
@@ -46,12 +49,16 @@ func (c *Client) DoWithRetry(req *http.Request, maxRetries int) (*http.Response,
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode >= 500 {
-			resp.Body.Close()
-			lastErr = fmt.Errorf("server error %s", resp.Status)
-			continue
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return resp, nil
 		}
-		return resp, nil
+
+		resp.Body.Close()
+		lastErr = fmt.Errorf("unexpected status %s", resp.Status)
+		// 4xx other than rate limiting is permanent: retrying only wastes time.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return nil, lastErr
+		}
 	}
 	return nil, lastErr
 }

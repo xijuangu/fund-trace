@@ -96,9 +96,10 @@ func (s *Store) UpdateFundName(code, name string) error {
 }
 
 // FundMetas returns the cached benchmark metadata for every fund, keyed by code.
+// Rows that have never been classified are left out so the caller looks them up.
 func (s *Store) FundMetas() (map[string]model.FundMeta, error) {
 	rows, err := s.db.Query(
-		"SELECT code, index_code, index_secid, index_weight, index_derive FROM funds",
+		"SELECT code, index_code, index_secid, index_weight, index_conf FROM funds",
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list fund metas: %w", err)
@@ -108,11 +109,14 @@ func (s *Store) FundMetas() (map[string]model.FundMeta, error) {
 	metas := make(map[string]model.FundMeta)
 	for rows.Next() {
 		var m model.FundMeta
-		var derive int
-		if err := rows.Scan(&m.Code, &m.IndexCode, &m.IndexSecID, &m.IndexWeight, &derive); err != nil {
+		var conf int
+		if err := rows.Scan(&m.Code, &m.IndexCode, &m.IndexSecID, &m.IndexWeight, &conf); err != nil {
 			return nil, fmt.Errorf("scan fund meta: %w", err)
 		}
-		m.DeriveOK = derive != 0
+		if conf < 0 {
+			continue
+		}
+		m.Confidence = model.EstimateConfidence(conf)
 		metas[m.Code] = m
 	}
 	return metas, rows.Err()
@@ -120,14 +124,10 @@ func (s *Store) FundMetas() (map[string]model.FundMeta, error) {
 
 // SaveFundMeta caches a fund's benchmark metadata.
 func (s *Store) SaveFundMeta(meta model.FundMeta) error {
-	derive := 0
-	if meta.DeriveOK {
-		derive = 1
-	}
 	_, err := s.db.Exec(
-		`UPDATE funds SET index_code = ?, index_secid = ?, index_weight = ?, index_derive = ?
+		`UPDATE funds SET index_code = ?, index_secid = ?, index_weight = ?, index_conf = ?
 		 WHERE code = ?`,
-		meta.IndexCode, meta.IndexSecID, meta.IndexWeight, derive, meta.Code,
+		meta.IndexCode, meta.IndexSecID, meta.IndexWeight, int(meta.Confidence), meta.Code,
 	)
 	if err != nil {
 		return fmt.Errorf("save fund meta %s: %w", meta.Code, err)

@@ -93,7 +93,7 @@ func (c *Client) fetchFundMeta(metaURLFmt, suggestURLFmt, code string) (*model.F
 		meta.IndexWeight = weight
 	}
 	meta.IndexSecID = c.resolveIndexSecID(suggestURLFmt, indexCode)
-	meta.DeriveOK = deriveOK(payload.Datas.FType)
+	meta.Confidence = estimateConfidence(payload.Datas.FType)
 	return meta, nil
 }
 
@@ -112,12 +112,20 @@ func parseBenchWeight(bench string) float64 {
 	return v / 100
 }
 
-// deriveOK reports whether the index-anchored estimate may override the
-// upstream value. QDII funds ("指数型-海外股票") settle NAV with FX and a
-// one-day lag; commodity funds ("指数型-其他") track non-equity underlyings.
-// For both, the index move is only a loose proxy, so they are left untouched.
-func deriveOK(fundType string) bool {
-	return strings.Contains(fundType, "指数型-股票")
+// estimateConfidence grades the index-derived estimate by fund type. Domestic
+// equity index funds track their benchmark closely. QDII funds
+// ("指数型-海外股票") settle NAV with FX and a one-day lag, and commodity funds
+// ("指数型-其他") track non-equity underlyings; both still get an estimate, but
+// it is flagged weak. Everything else has no usable anchor.
+func estimateConfidence(fundType string) model.EstimateConfidence {
+	switch {
+	case strings.Contains(fundType, "指数型-股票"):
+		return model.ConfidenceStrong
+	case strings.Contains(fundType, "指数型"):
+		return model.ConfidenceWeak
+	default:
+		return model.ConfidenceNone
+	}
 }
 
 func (c *Client) resolveIndexSecID(suggestURLFmt, indexCode string) string {

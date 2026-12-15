@@ -101,13 +101,16 @@ func (s *Store) Migrate() error {
 		}
 	}
 
-	// Benchmark metadata used by the index-anchored estimate validation.
-	// Cached here so each fund only needs one lookup, ever.
+	// Benchmark metadata used by the index-derived intraday estimate.
+	// Cached here so each fund only needs one lookup, ever. index_conf is -1
+	// until the fund has been classified, which forces one lookup for rows
+	// written before the confidence levels existed.
 	fundCols := []struct{ col, def string }{
 		{"index_code", "TEXT NOT NULL DEFAULT ''"},
 		{"index_secid", "TEXT NOT NULL DEFAULT ''"},
 		{"index_weight", "REAL NOT NULL DEFAULT 0"},
 		{"index_derive", "INTEGER NOT NULL DEFAULT 0"},
+		{"index_conf", "INTEGER NOT NULL DEFAULT -1"},
 	}
 	for _, fc := range fundCols {
 		_, err := s.db.Exec(fmt.Sprintf("ALTER TABLE funds ADD COLUMN %s %s", fc.col, fc.def))

@@ -25,31 +25,41 @@ var listCmd = &cobra.Command{
 			dbNames[f.Code] = f.Name
 		}
 
-		var rtFunds []model.RealTimeFund
+		rows := make([]tui.AssetRow, 0, len(codes))
 		for _, code := range codes {
-			if rt, ok := funds[code]; ok && rt != nil {
-				r := *rt
-				if r.Name == "" {
-					r.Name = dbNames[code]
-				}
-				rtFunds = append(rtFunds, r)
-			} else {
-				rtFunds = append(rtFunds, model.RealTimeFund{
-					Code:      code,
-					Name:      dbNames[code],
-					Available: false,
-				})
+			rt := funds[code]
+			if rt == nil {
+				rt = &model.RealTimeFund{Code: code}
 			}
+			name := rt.Name
+			if name == "" {
+				name = dbNames[code]
+			}
+			rows = append(rows, tui.AssetRow{
+				Kind:           model.AssetKindFund,
+				Code:           code,
+				Name:           name,
+				Available:      rt.Available,
+				Value:          rt.UnitNAV,
+				NAVDate:        rt.NAVDate,
+				HasEstimate:    rt.HasEstimate,
+				WeakEstimate:   rt.Confidence == model.ConfidenceWeak,
+				NoBenchmark:    rt.NoBenchmark,
+				EstChangePct:   rt.EstChangePct,
+				IndexChangePct: rt.IndexChangePct,
+				IndexTime:      rt.IndexTime,
+				IndexStale:     rt.IndexStale,
+			})
 		}
-		sort.Slice(rtFunds, func(i, j int) bool {
-			return rtFunds[i].Code < rtFunds[j].Code
+		sort.Slice(rows, func(i, j int) bool {
+			return rows[i].Code < rows[j].Code
 		})
 
 		termW, _, err := term.GetSize(int(os.Stdout.Fd()))
 		if err != nil || termW == 0 {
 			termW = 120
 		}
-		fmt.Print(tui.RenderFundTable(rtFunds, nil, -1, termW))
+		fmt.Print(tui.RenderAssetTable(rows, nil, -1, 0, len(rows), termW))
 		fmt.Println()
 
 		stockEntries := cfg.StockEntries()

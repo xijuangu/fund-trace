@@ -98,7 +98,7 @@ func TestFundMetaCache(t *testing.T) {
 		IndexCode:   "H30269",
 		IndexSecID:  "2.H30269",
 		IndexWeight: 0.95,
-		DeriveOK:    true,
+		Confidence:  model.ConfidenceStrong,
 	}
 	if err := s.SaveFundMeta(meta); err != nil {
 		t.Fatal(err)
@@ -112,7 +112,7 @@ func TestFundMetaCache(t *testing.T) {
 	if !ok {
 		t.Fatal("meta cache missing 020602")
 	}
-	if got.IndexCode != "H30269" || got.IndexSecID != "2.H30269" || got.IndexWeight != 0.95 || !got.DeriveOK {
+	if got.IndexCode != "H30269" || got.IndexSecID != "2.H30269" || got.IndexWeight != 0.95 || got.Confidence != model.ConfidenceStrong {
 		t.Fatalf("unexpected meta: %+v", got)
 	}
 

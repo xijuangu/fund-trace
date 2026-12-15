@@ -94,15 +94,19 @@ type AssetRow struct {
 	Code       string
 	Name       string
 	Available  bool
-	Value      float64
-	Previous   float64
-	ChangePct  float64
+	Value      float64 // fund: T-1 unit NAV; stock: current price
+	ChangePct  float64 // stock: real-time change %
 	UpdateTime string
-	// Derived marks a fund whose change was replaced by the index-anchored
-	// estimate; Uncertain marks a fund whose two upstream pairs disagree and
-	// no benchmark index was available to break the tie.
-	Derived   bool
-	Uncertain bool
+
+	// Fund intraday estimate derived from the benchmark index.
+	NAVDate        string
+	HasEstimate    bool
+	WeakEstimate   bool
+	NoBenchmark    bool
+	EstChangePct   float64
+	IndexChangePct float64
+	IndexTime      string
+	IndexStale     bool
 }
 
 // ---- Model ----
@@ -867,6 +871,27 @@ func (m *Model) detailView() string {
 		return sb.String()
 	}
 
+	if rt, ok := m.realtime[m.detailAsset.Code]; ok && rt != nil && rt.Available {
+		sb.WriteString(fmt.Sprintf("  T-1 NAV:         %.4f (%s, %s)\n",
+			rt.UnitNAV, rt.NAVDate, RenderChange(rt.PrevChangePct)))
+		switch {
+		case rt.HasEstimate:
+			weak := ""
+			if rt.Confidence == model.ConfidenceWeak {
+				weak = "  (弱基准，仅供参考)"
+			}
+			sb.WriteString(fmt.Sprintf("  基准指数:        %s %s%s\n", rt.IndexName, RenderChange(rt.IndexChangePct), weak))
+			sb.WriteString(fmt.Sprintf("  估算涨跌:        %s\n", RenderChange(rt.EstChangePct)))
+			sb.WriteString(fmt.Sprintf("  估算净值:        %.4f\n", rt.EstNAV))
+			sb.WriteString(fmt.Sprintf("  指数时间:        %s\n", rt.IndexTime))
+		case rt.NoBenchmark:
+			sb.WriteString("  基准指数:        无（主动基金，无法推算盘中涨跌）\n")
+		default:
+			sb.WriteString("  基准指数:        暂无行情\n")
+		}
+		sb.WriteString("\n")
+	}
+
 	tr := m.detailTrend
 	sb.WriteString(fmt.Sprintf("  Direction:       %s\n", colorizeDirection(tr.Direction)))
 	sb.WriteString(fmt.Sprintf("  5-day change:    %s\n", RenderChange(tr.Change5D)))
@@ -939,6 +964,19 @@ func (m *Model) helpView() string {
 			"  h              Show this help",
 			"  q or Esc       Quit",
 			"",
+			"  Columns",
+			"  ───────",
+			"  NAV/Price      基金: T-1 确认净值；股票: 现价",
+			"  估算%          基金: 基准指数推算的盘中涨跌；股票: 实时涨跌",
+			"  指数%          基金: 基准指数实时涨跌；股票: —",
+			"  Updated        指数行情时间；无估算时显示净值日期（灰色=数据滞后）",
+			"",
+			"  Markers",
+			"  ───────",
+			"  ≈              弱基准推算（QDII / 商品），仅供参考",
+			"  无基准         主动基金没有基准指数，没有盘中数据",
+			"  —              暂无数据",
+			"",
 			StatusStyle.Render("Press any key to return"),
 		),
 	)
@@ -974,16 +1012,19 @@ func (m *Model) resolveAssetList() []AssetRow {
 					name = a.Name
 				}
 				rows = append(rows, AssetRow{
-					Kind:       model.AssetKindFund,
-					Code:       a.Code,
-					Name:       name,
-					Available:  rt.Available,
-					Value:      rt.EstimatedNAV,
-					Previous:   rt.PreviousNAV,
-					ChangePct:  rt.DailyChangePct,
-					UpdateTime: rt.UpdateTime,
-					Derived:    rt.Derived,
-					Uncertain:  rt.Uncertain,
+					Kind:           model.AssetKindFund,
+					Code:           a.Code,
+					Name:           name,
+					Available:      rt.Available,
+					Value:          rt.UnitNAV,
+					NAVDate:        rt.NAVDate,
+					HasEstimate:    rt.HasEstimate,
+					WeakEstimate:   rt.Confidence == model.ConfidenceWeak,
+					NoBenchmark:    rt.NoBenchmark,
+					EstChangePct:   rt.EstChangePct,
+					IndexChangePct: rt.IndexChangePct,
+					IndexTime:      rt.IndexTime,
+					IndexStale:     rt.IndexStale,
 				})
 			} else {
 				rows = append(rows, AssetRow{
@@ -1003,7 +1044,6 @@ func (m *Model) resolveAssetList() []AssetRow {
 					Name:       or(q.Name, a.Name),
 					Available:  q.Available,
 					Value:      q.Value,
-					Previous:   q.Previous,
 					ChangePct:  q.ChangePct,
 					UpdateTime: q.UpdateTime,
 				})
@@ -1151,13 +1191,13 @@ func heartbeatCmd() tea.Cmd {
 	})
 }
 
-// fetchFundQuotes fetches real-time estimates, reconciling stale upstream
-// values with each fund's benchmark index when the quote service is available.
+// fetchFundQuotes fetches confirmed NAVs plus the index-derived intraday
+// estimate when the quote service is available.
 func (m *Model) fetchFundQuotes(codes []string) map[string]*model.RealTimeFund {
 	if m.quotes != nil {
 		return m.quotes.FundQuotes(codes)
 	}
-	return m.fetcher.FetchAllRealTime(codes)
+	return m.fetcher.FetchFundNAVs(codes)
 }
 
 // fetchDataCmd fetches real-time fund data, stock quotes, AND historical NAV data for sparklines.
@@ -1189,9 +1229,9 @@ func (m *Model) fetchDataCmd() tea.Cmd {
 			for i, snap := range snaps {
 				values[len(snaps)-1-i] = snap.DailyGrowthPct
 			}
-			// Append today's real-time change so the rightmost block reflects now.
-			if fund, ok := funds[code]; ok && fund != nil && fund.Available {
-				values = append(values, fund.DailyChangePct)
+			// Append today's intraday estimate so the rightmost block reflects now.
+			if fund, ok := funds[code]; ok && fund != nil && fund.HasEstimate {
+				values = append(values, fund.EstChangePct)
 			}
 			trendHist[model.QuoteKey(model.AssetKindFund, "", code)] = values
 		}

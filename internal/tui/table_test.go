@@ -31,19 +31,67 @@ func TestRenderAssetTableRendersStockTrend(t *testing.T) {
 	}
 }
 
-func TestChangeCellFlags(t *testing.T) {
-	derived := changeCell(0.69, true, false)
-	if !strings.Contains(derived, "~") || !strings.Contains(derived, "+0.69%") {
-		t.Errorf("derived cell = %q, want a ~ prefix and +0.69%%", derived)
+func TestEstimateCellFlags(t *testing.T) {
+	strong := estimateCell(AssetRow{
+		Kind: model.AssetKindFund, Available: true, HasEstimate: true, EstChangePct: 0.69,
+	})
+	if strings.ContainsAny(strong, "≈") || !strings.Contains(strong, "+0.69%") {
+		t.Errorf("strong cell = %q, want a plain +0.69%%", strong)
 	}
 
-	uncertain := changeCell(-1.27, false, true)
-	if !strings.HasPrefix(uncertain, "-1.27%") || !strings.HasSuffix(uncertain, "?") {
-		t.Errorf("uncertain cell = %q, want a ? suffix", uncertain)
+	weak := estimateCell(AssetRow{
+		Kind: model.AssetKindFund, Available: true, HasEstimate: true, WeakEstimate: true, EstChangePct: -0.65,
+	})
+	if !strings.HasPrefix(weak, "≈") || !strings.Contains(weak, "-0.65%") {
+		t.Errorf("weak cell = %q, want a ≈ prefix", weak)
 	}
 
-	if plain := changeCell(0, false, false); strings.ContainsAny(plain, "~?") {
-		t.Errorf("plain cell = %q, want no flags", plain)
+	noBenchmark := estimateCell(AssetRow{
+		Kind: model.AssetKindFund, Available: true, NoBenchmark: true,
+	})
+	if !strings.Contains(noBenchmark, "无基准") {
+		t.Errorf("no-benchmark cell = %q, want 无基准", noBenchmark)
+	}
+
+	missing := estimateCell(AssetRow{Kind: model.AssetKindFund, Available: true})
+	if !strings.Contains(missing, "—") {
+		t.Errorf("missing-quote cell = %q, want —", missing)
+	}
+}
+
+func TestIndexCell(t *testing.T) {
+	fund := indexCell(AssetRow{
+		Kind: model.AssetKindFund, Available: true, HasEstimate: true, IndexChangePct: -1.37,
+	})
+	if !strings.Contains(fund, "-1.37%") {
+		t.Errorf("fund index cell = %q, want -1.37%%", fund)
+	}
+
+	stock := indexCell(AssetRow{Kind: model.AssetKindStock, Available: true, ChangePct: 1.5})
+	if !strings.Contains(stock, "—") {
+		t.Errorf("stock index cell = %q, want —", stock)
+	}
+}
+
+func TestUpdatedCellPrefersIndexTime(t *testing.T) {
+	withEstimate := updatedCell(AssetRow{
+		Kind:        model.AssetKindFund,
+		Available:   true,
+		HasEstimate: true,
+		IndexTime:   "2026-12-15 14:02:22",
+		NAVDate:     "2026-12-14",
+	})
+	if withEstimate != "14:02:22" {
+		t.Errorf("updated = %q, want the index quote time", withEstimate)
+	}
+
+	withoutEstimate := updatedCell(AssetRow{
+		Kind:      model.AssetKindFund,
+		Available: true,
+		NAVDate:   "2026-12-14",
+	})
+	if withoutEstimate != "2026-12-14" {
+		t.Errorf("updated = %q, want the NAV date", withoutEstimate)
 	}
 }
 
@@ -61,26 +109,44 @@ func TestShortUpdateTime(t *testing.T) {
 	}
 }
 
-func TestRenderAssetTableShowsDerivedValueAndUpdateTime(t *testing.T) {
+func TestRenderAssetTableShowsEstimateAndIndexColumns(t *testing.T) {
 	rows := []AssetRow{{
-		Kind:       model.AssetKindFund,
-		Code:       "012969",
-		Name:       "鹏华国证半导体芯片ETF联接A",
-		Available:  true,
-		Value:      1.1284,
-		ChangePct:  0.69,
-		UpdateTime: "2026-10-20 11:32:00",
-		Derived:    true,
+		Kind:           model.AssetKindFund,
+		Code:           "012969",
+		Name:           "鹏华国证半导体芯片ETF联接A",
+		Available:      true,
+		Value:          1.0820,
+		NAVDate:        "2026-12-14",
+		HasEstimate:    true,
+		EstChangePct:   0.69,
+		IndexChangePct: 0.73,
+		IndexTime:      "2026-12-15 14:02:22",
 	}}
 
 	out := RenderAssetTable(rows, nil, -1, 0, 20, 160)
-	if !strings.Contains(out, "Updated") {
-		t.Fatalf("expected an Updated column, got:\n%s", out)
+	for _, want := range []string{"估算%", "指数%", "1.0820", "+0.69%", "+0.73%", "14:02:22"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in the row, got:\n%s", want, out)
+		}
 	}
-	if !strings.Contains(out, "11:32:00") {
-		t.Fatalf("expected the update time in the row, got:\n%s", out)
+}
+
+func TestRenderAssetTableMarksFundWithoutBenchmark(t *testing.T) {
+	rows := []AssetRow{{
+		Kind:        model.AssetKindFund,
+		Code:        "016068",
+		Name:        "鹏华新能源汽车主题混合C",
+		Available:   true,
+		Value:       1.1027,
+		NAVDate:     "2026-12-14",
+		NoBenchmark: true,
+	}}
+
+	out := RenderAssetTable(rows, nil, -1, 0, 20, 160)
+	if !strings.Contains(out, "无基准") {
+		t.Fatalf("expected a 无基准 marker, got:\n%s", out)
 	}
-	if !strings.Contains(out, "~") {
-		t.Fatalf("expected a derived marker on the change value, got:\n%s", out)
+	if !strings.Contains(out, "2026-12-14") {
+		t.Fatalf("expected the NAV date in the Updated column, got:\n%s", out)
 	}
 }

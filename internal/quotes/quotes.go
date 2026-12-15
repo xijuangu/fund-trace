@@ -1,4 +1,5 @@
-// Package quotes orchestrates real-time fund quote fetching and validation.
+// Package quotes orchestrates fund NAV fetching and the index-derived intraday
+// estimate.
 package quotes
 
 import (
@@ -16,41 +17,65 @@ const (
 	// benchmark lookup on every refresh cycle.
 	metaRetryInterval = 10 * time.Minute
 	metaFetchWorkers  = 4
+
+	// indexFreshTTL is how long a fetched index snapshot is considered
+	// current. Past it the estimate is still shown but flagged stale.
+	indexFreshTTL = 3 * time.Minute
+
+	// indexMaxTTL bounds how long a snapshot may be reused at all. Past it the
+	// estimate is dropped rather than presented as if it were live.
+	indexMaxTTL = 10 * time.Minute
+
+	// indexRetryBackoff spaces out index requests after a failure so a flaky
+	// endpoint is not hammered on every refresh cycle.
+	indexRetryBackoff = 2 * time.Minute
 )
 
-// Service fetches real-time fund quotes and reconciles them with each fund's
-// benchmark index. Benchmark metadata is cached in the database, so the extra
-// lookups only happen once per fund.
-type Service struct {
-	client    *fetcher.Client
-	store     *store.Store
-	tolerance float64
+// FundFetcher is the subset of fetcher.Client the service needs.
+type FundFetcher interface {
+	FetchFundNAVs(codes []string) map[string]*model.RealTimeFund
+	FetchFundMeta(code string) (*model.FundMeta, error)
+	FetchIndexQuotes(secids []string) (map[string]model.IndexQuote, error)
+}
 
-	mu    sync.Mutex
-	metas map[string]model.FundMeta
-	tried map[string]time.Time
+type indexSnapshot struct {
+	quotes map[string]model.IndexQuote
+	at     time.Time
+}
+
+// Service fetches confirmed fund NAVs and derives each fund's intraday move
+// from its benchmark index. Benchmark metadata is cached in the database, so
+// the extra lookups only happen once per fund. Index quotes are cached in
+// memory so a flaky endpoint does not immediately blank the estimates.
+type Service struct {
+	client       FundFetcher
+	store        *store.Store
+	freshTTL     time.Duration
+	maxTTL       time.Duration
+	retryBackoff time.Duration
+
+	mu      sync.Mutex
+	metas   map[string]model.FundMeta
+	tried   map[string]time.Time
+	index   *indexSnapshot
+	retryAt time.Time
 }
 
 // New builds a Service. st may be nil, in which case metadata is kept in memory
 // only.
-func New(client *fetcher.Client, st *store.Store) *Service {
+func New(client FundFetcher, st *store.Store) *Service {
 	s := &Service{
-		client:    client,
-		store:     st,
-		tolerance: fetcher.DefaultAnchorTolerance,
-		metas:     make(map[string]model.FundMeta),
-		tried:     make(map[string]time.Time),
+		client:       client,
+		store:        st,
+		freshTTL:     indexFreshTTL,
+		maxTTL:       indexMaxTTL,
+		retryBackoff: indexRetryBackoff,
+		metas:        make(map[string]model.FundMeta),
+		tried:        make(map[string]time.Time),
 	}
 	if st != nil {
 		if metas, err := st.FundMetas(); err == nil {
-			// Rows with a zero weight have never been fetched; keep them out
-			// of the cache so they are looked up on first use.
-			s.metas = make(map[string]model.FundMeta, len(metas))
-			for code, meta := range metas {
-				if meta.IndexWeight > 0 {
-					s.metas[code] = meta
-				}
-			}
+			s.metas = metas
 		} else {
 			slog.Warn("load fund meta cache failed", "error", err)
 		}
@@ -58,17 +83,28 @@ func New(client *fetcher.Client, st *store.Store) *Service {
 	return s
 }
 
-// FundQuotes returns real-time estimates for the given fund codes, with stale
-// or inconsistent upstream values corrected by the benchmark index.
+// FundQuotes returns the latest confirmed NAV for each fund plus the intraday
+// estimate derived from its benchmark index.
 func (s *Service) FundQuotes(codes []string) map[string]*model.RealTimeFund {
-	funds := s.client.FetchAllRealTime(codes)
-
+	funds := s.client.FetchFundNAVs(codes)
 	metas := s.metasFor(codes)
-	changes := s.indexChanges(metas)
-	if n := fetcher.ApplyIndexAnchor(funds, metas, changes, s.tolerance); n > 0 {
+	quotes, age := s.indexQuotes(metas)
+
+	stale := age > s.freshTTL
+	if age > s.maxTTL {
+		// The snapshot is too old to present as an intraday estimate.
+		quotes = nil
+	}
+
+	if n := fetcher.ApplyIndexEstimate(funds, metas, quotes); n > 0 && stale {
+		for _, fund := range funds {
+			if fund != nil && fund.HasEstimate {
+				fund.IndexStale = true
+			}
+		}
 		// Debug level on purpose: the TUI owns the terminal, so anything
 		// written to stderr corrupts the alt-screen layout.
-		slog.Debug("index anchor corrected stale fund estimates", "funds", n)
+		slog.Debug("index estimates served from a stale snapshot", "funds", n, "age", age.Round(time.Second))
 	}
 	return funds
 }
@@ -148,22 +184,66 @@ func (s *Service) fetchMetas(codes []string) {
 	}
 }
 
-// indexChanges fetches the intraday move of every benchmark index in use.
-func (s *Service) indexChanges(metas map[string]model.FundMeta) map[string]float64 {
+// indexQuotes returns the benchmark index moves plus the age of the snapshot
+// they come from. A nil map means no usable data is available.
+func (s *Service) indexQuotes(metas map[string]model.FundMeta) (map[string]model.IndexQuote, time.Duration) {
 	secids := make([]string, 0, len(metas))
 	for _, meta := range metas {
-		if meta.DeriveOK && meta.IndexSecID != "" {
+		if meta.Confidence != model.ConfidenceNone && meta.IndexSecID != "" {
 			secids = append(secids, meta.IndexSecID)
 		}
 	}
 	if len(secids) == 0 {
-		return nil
+		return nil, 0
 	}
 
-	changes, err := s.client.FetchIndexChanges(secids)
-	if err != nil {
-		slog.Warn("fetch index quotes failed", "error", err)
-		return nil
+	s.mu.Lock()
+	now := time.Now()
+	if s.index != nil && now.Before(s.retryAt) {
+		quotes := copyQuotes(s.index.quotes)
+		age := now.Sub(s.index.at)
+		s.mu.Unlock()
+		return quotes, age
 	}
-	return changes
+	s.mu.Unlock()
+
+	quotes, err := s.client.FetchIndexQuotes(secids)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now = time.Now()
+
+	if len(quotes) == 0 {
+		s.retryAt = now.Add(s.retryBackoff)
+		if s.index == nil {
+			slog.Warn("fetch index quotes failed, no cached snapshot", "error", err)
+			return nil, 0
+		}
+		slog.Debug("fetch index quotes failed, using cached snapshot",
+			"error", err, "age", now.Sub(s.index.at).Round(time.Second))
+		return copyQuotes(s.index.quotes), now.Sub(s.index.at)
+	}
+
+	s.retryAt = time.Time{}
+	switch {
+	case s.index == nil:
+		s.index = &indexSnapshot{quotes: quotes, at: now}
+	case len(quotes) >= len(secids):
+		s.index = &indexSnapshot{quotes: quotes, at: now}
+	default:
+		// Partial response: merge, but keep the older timestamp because part
+		// of the snapshot is still from the previous fetch.
+		for secid, quote := range quotes {
+			s.index.quotes[secid] = quote
+		}
+	}
+	return copyQuotes(s.index.quotes), now.Sub(s.index.at)
+}
+
+func copyQuotes(src map[string]model.IndexQuote) map[string]model.IndexQuote {
+	dst := make(map[string]model.IndexQuote, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }

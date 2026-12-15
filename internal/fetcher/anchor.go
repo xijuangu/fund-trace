@@ -6,83 +6,61 @@ import (
 	"fund-trace/internal/model"
 )
 
-const (
-	// DefaultAnchorTolerance is how far (in percentage points) the upstream
-	// change may deviate from the index-implied change before it is treated as
-	// stale and replaced by the anchored value.
-	DefaultAnchorTolerance = 0.35
+// indexTimeLayout is how an index quote timestamp is rendered for display.
+const indexTimeLayout = "2006-01-02 15:04:05"
 
-	// DefaultPairTolerance is how far the two upstream valuation pairs may
-	// drift apart before a fund without a benchmark index is flagged uncertain.
-	DefaultPairTolerance = 0.50
-)
-
-// ApplyIndexAnchor reconciles each fund's real-time estimate with the move of
-// its benchmark index.
+// ApplyIndexEstimate derives each fund's intraday move from its benchmark
+// index:
 //
-// Sina serves two valuation pairs that update on different schedules, and
-// either one can freeze near the previous NAV while the market is open. The
-// benchmark index provides an independent reference:
+//	EstChangePct = IndexChangePct × benchmark weight
+//	EstNAV       = UnitNAV × (1 + EstChangePct/100)
 //
-//	implied = index change × benchmark weight (usually 95%)
-//
-// When the upstream change deviates from the implied change by more than
-// tolerance, the upstream value is replaced by the anchored estimate and the
-// row is marked Derived. Funds without a usable anchor are left untouched;
-// active funds (no benchmark) are marked Uncertain when the two upstream pairs
-// disagree materially, since there is no way to tell which one is stale.
-//
-// It mutates funds in place and returns the number of adjusted rows.
-func ApplyIndexAnchor(
+// This is the only intraday source left: fund companies no longer publish
+// intraday valuations, so there is nothing to reconcile the estimate against.
+// Funds without a benchmark index are marked NoBenchmark and left without an
+// estimate; funds whose index has no quote are simply skipped. It mutates
+// funds in place and returns the number of rows that received an estimate.
+func ApplyIndexEstimate(
 	funds map[string]*model.RealTimeFund,
 	metas map[string]model.FundMeta,
-	indexChanges map[string]float64,
-	tolerance float64,
+	quotes map[string]model.IndexQuote,
 ) int {
-	if tolerance <= 0 {
-		tolerance = DefaultAnchorTolerance
-	}
-
-	adjusted := 0
+	estimated := 0
 	for code, fund := range funds {
 		if fund == nil || !fund.Available {
 			continue
 		}
 
-		meta, hasMeta := metas[code]
-		if hasMeta && meta.DeriveOK && meta.IndexSecID != "" {
-			if indexChange, ok := indexChanges[meta.IndexSecID]; ok {
-				weight := meta.IndexWeight
-				if weight <= 0 || weight > 1 {
-					weight = DefaultIndexWeight
-				}
-				implied := indexChange * weight
-				if math.Abs(fund.DailyChangePct-implied) > tolerance {
-					fund.DailyChangePct = roundTo(implied, 4)
-					if fund.PreviousNAV > 0 {
-						fund.EstimatedNAV = roundTo(fund.PreviousNAV*(1+implied/100), 4)
-					}
-					fund.Derived = true
-					adjusted++
-				}
-				continue
-			}
-		}
-
-		// No usable anchor: flag a material disagreement between the two
-		// upstream pairs, but only for active funds. QDII and commodity funds
-		// legitimately diverge from the index-level estimate.
-		if hasMeta && meta.IndexCode != "" {
+		meta, ok := metas[code]
+		if !ok {
 			continue
 		}
-		if fund.AltChangePct != 0 {
-			expected := fund.AltChangePct * DefaultIndexWeight
-			if math.Abs(fund.DailyChangePct-expected) > DefaultPairTolerance {
-				fund.Uncertain = true
-			}
+		if meta.Confidence == model.ConfidenceNone || meta.IndexSecID == "" {
+			fund.NoBenchmark = true
+			continue
 		}
+
+		quote, ok := quotes[meta.IndexSecID]
+		if !ok {
+			continue
+		}
+
+		weight := meta.IndexWeight
+		if weight <= 0 || weight > 1 {
+			weight = DefaultIndexWeight
+		}
+		implied := quote.Change * weight
+
+		fund.HasEstimate = true
+		fund.Confidence = meta.Confidence
+		fund.IndexName = quote.Name
+		fund.IndexChangePct = roundTo(quote.Change, 4)
+		fund.EstChangePct = roundTo(implied, 4)
+		fund.EstNAV = roundTo(fund.UnitNAV*(1+implied/100), 4)
+		fund.IndexTime = quote.At.Format(indexTimeLayout)
+		estimated++
 	}
-	return adjusted
+	return estimated
 }
 
 func roundTo(v float64, digits int) float64 {

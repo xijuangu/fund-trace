@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"fund-trace/internal/model"
 )
 
 const fundMetaSample = `{"Datas":{
@@ -63,8 +65,8 @@ func TestFetchFundMeta_IndexFund(t *testing.T) {
 	if meta.IndexWeight != 0.95 {
 		t.Errorf("IndexWeight = %v, want 0.95", meta.IndexWeight)
 	}
-	if !meta.DeriveOK {
-		t.Error("DeriveOK = false, want true for a domestic equity index fund")
+	if meta.Confidence != model.ConfidenceStrong {
+		t.Errorf("Confidence = %v, want strong for a domestic equity index fund", meta.Confidence)
 	}
 }
 
@@ -119,16 +121,17 @@ func TestParseBenchWeight(t *testing.T) {
 	}
 }
 
-func TestDeriveOK(t *testing.T) {
-	cases := map[string]bool{
-		"指数型-股票":   true,
-		"指数型-海外股票": false,
-		"指数型-其他":   false,
-		"混合型-偏股":   false,
+func TestEstimateConfidence(t *testing.T) {
+	cases := map[string]model.EstimateConfidence{
+		"指数型-股票":   model.ConfidenceStrong,
+		"指数型-海外股票": model.ConfidenceWeak,
+		"指数型-其他":   model.ConfidenceWeak,
+		"混合型-偏股":   model.ConfidenceNone,
+		"":         model.ConfidenceNone,
 	}
 	for fundType, want := range cases {
-		if got := deriveOK(fundType); got != want {
-			t.Errorf("deriveOK(%q) = %v, want %v", fundType, got, want)
+		if got := estimateConfidence(fundType); got != want {
+			t.Errorf("estimateConfidence(%q) = %v, want %v", fundType, got, want)
 		}
 	}
 }

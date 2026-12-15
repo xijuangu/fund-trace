@@ -60,7 +60,9 @@ func (n *Notifier) CheckAlerts(funds []model.RealTimeFund, alerts []model.Alert)
 				break
 			}
 		}
-		if fund == nil || !fund.Available {
+		if fund == nil || !fund.Available || !fund.HasEstimate {
+			// Without an intraday estimate there is nothing to alert on: the
+			// confirmed NAV change belongs to the previous trading day.
 			continue
 		}
 
@@ -76,11 +78,11 @@ func (n *Notifier) CheckAlerts(funds []model.RealTimeFund, alerts []model.Alert)
 		hit := false
 		switch alert.Type {
 		case model.AlertDrop:
-			if fund.DailyChangePct <= alert.ThresholdPct {
+			if fund.EstChangePct <= alert.ThresholdPct {
 				hit = true
 			}
 		case model.AlertRise:
-			if fund.DailyChangePct >= alert.ThresholdPct {
+			if fund.EstChangePct >= alert.ThresholdPct {
 				hit = true
 			}
 		}

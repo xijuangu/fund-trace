@@ -3,6 +3,7 @@ package fetcher
 import (
 	"math"
 	"testing"
+	"time"
 
 	"fund-trace/internal/model"
 )
@@ -11,163 +12,141 @@ func approxEqual(a, b, eps float64) bool {
 	return math.Abs(a-b) <= eps
 }
 
-func fundWithChange(change, previousNAV, alt float64) *model.RealTimeFund {
+func fundWithNAV(unitNAV float64) *model.RealTimeFund {
 	return &model.RealTimeFund{
-		Code:           "020602",
-		EstimatedNAV:   previousNAV,
-		PreviousNAV:    previousNAV,
-		DailyChangePct: change,
-		AltChangePct:   alt,
-		Available:      true,
+		Code:      "020602",
+		UnitNAV:   unitNAV,
+		NAVDate:   "2026-12-14",
+		Available: true,
 	}
 }
 
-func indexMeta(code, secid string, weight float64) model.FundMeta {
+func indexMeta(code, secid string, weight float64, conf model.EstimateConfidence) model.FundMeta {
 	return model.FundMeta{
 		Code:        code,
 		IndexCode:   "H30269",
 		IndexSecID:  secid,
 		IndexWeight: weight,
-		DeriveOK:    true,
+		Confidence:  conf,
 	}
 }
 
-// The captured 11:29 payload: Sina reported +0.0341% while the benchmark index
-// was down 1.37%. The stale value must be replaced by the anchored estimate.
-func TestApplyIndexAnchor_StaleUpstreamReplaced(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"020602": fundWithChange(0.0341, 1.1185, -1.3633),
-	}
-	metas := map[string]model.FundMeta{
-		"020602": indexMeta("020602", "2.H30269", 0.95),
-	}
-	changes := map[string]float64{"2.H30269": -1.37}
+var quoteAt = time.Date(2026, 12, 15, 14, 2, 22, 0, time.Local)
 
-	if n := ApplyIndexAnchor(funds, metas, changes, DefaultAnchorTolerance); n != 1 {
-		t.Fatalf("adjusted = %d, want 1", n)
+func indexQuotes(secid string, change float64) map[string]model.IndexQuote {
+	return map[string]model.IndexQuote{
+		secid: {Name: "红利低波", Change: change, At: quoteAt},
+	}
+}
+
+func TestApplyIndexEstimate_DerivesFromIndex(t *testing.T) {
+	funds := map[string]*model.RealTimeFund{"020602": fundWithNAV(1.1185)}
+	metas := map[string]model.FundMeta{
+		"020602": indexMeta("020602", "2.H30269", 0.95, model.ConfidenceStrong),
+	}
+
+	if n := ApplyIndexEstimate(funds, metas, indexQuotes("2.H30269", -1.37)); n != 1 {
+		t.Fatalf("estimated = %d, want 1", n)
 	}
 
 	f := funds["020602"]
-	if !f.Derived {
-		t.Error("Derived = false, want true")
+	if !f.HasEstimate {
+		t.Fatal("HasEstimate = false, want true")
 	}
-	if want := -1.3015; !approxEqual(f.DailyChangePct, want, 0.0001) {
-		t.Errorf("DailyChangePct = %v, want %v", f.DailyChangePct, want)
+	if f.Confidence != model.ConfidenceStrong {
+		t.Errorf("Confidence = %v, want strong", f.Confidence)
 	}
-	if want := 1.1039; !approxEqual(f.EstimatedNAV, want, 0.0001) {
-		t.Errorf("EstimatedNAV = %v, want %v", f.EstimatedNAV, want)
+	if want := -1.3015; !approxEqual(f.EstChangePct, want, 0.0001) {
+		t.Errorf("EstChangePct = %v, want %v", f.EstChangePct, want)
+	}
+	if want := 1.1039; !approxEqual(f.EstNAV, want, 0.0001) {
+		t.Errorf("EstNAV = %v, want %v", f.EstNAV, want)
+	}
+	if want := -1.37; !approxEqual(f.IndexChangePct, want, 0.0001) {
+		t.Errorf("IndexChangePct = %v, want %v", f.IndexChangePct, want)
+	}
+	if f.IndexName != "红利低波" {
+		t.Errorf("IndexName = %q, want 红利低波", f.IndexName)
+	}
+	if f.IndexTime != "2026-12-15 14:02:22" {
+		t.Errorf("IndexTime = %q, want 2026-12-15 14:02:22", f.IndexTime)
 	}
 }
 
-// The 11:33 payload already agreed with the index; it must be left untouched.
-func TestApplyIndexAnchor_ConsistentUpstreamKept(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"020602": fundWithChange(-1.272, 1.1185, -1.3633),
-	}
+// A weak benchmark still yields an estimate, but it must be marked so the UI
+// can flag it.
+func TestApplyIndexEstimate_WeakConfidenceMarked(t *testing.T) {
+	funds := map[string]*model.RealTimeFund{"012349": fundWithNAV(0.4873)}
 	metas := map[string]model.FundMeta{
-		"020602": indexMeta("020602", "2.H30269", 0.95),
+		"012349": indexMeta("012349", "124.HSTECH", 0.95, model.ConfidenceWeak),
 	}
-	changes := map[string]float64{"2.H30269": -1.37}
 
-	if n := ApplyIndexAnchor(funds, metas, changes, DefaultAnchorTolerance); n != 0 {
-		t.Fatalf("adjusted = %d, want 0", n)
+	if n := ApplyIndexEstimate(funds, metas, indexQuotes("124.HSTECH", -1.27)); n != 1 {
+		t.Fatalf("estimated = %d, want 1", n)
+	}
+	if got := funds["012349"].Confidence; got != model.ConfidenceWeak {
+		t.Errorf("Confidence = %v, want weak", got)
+	}
+}
+
+// Active funds have no benchmark: they are marked and left without an estimate.
+func TestApplyIndexEstimate_ActiveFundMarkedNoBenchmark(t *testing.T) {
+	funds := map[string]*model.RealTimeFund{"016068": fundWithNAV(1.1027)}
+	metas := map[string]model.FundMeta{
+		"016068": {Code: "016068", IndexWeight: 0.95, Confidence: model.ConfidenceNone},
+	}
+
+	if n := ApplyIndexEstimate(funds, metas, nil); n != 0 {
+		t.Fatalf("estimated = %d, want 0", n)
+	}
+	f := funds["016068"]
+	if f.HasEstimate {
+		t.Error("HasEstimate = true, want false")
+	}
+	if !f.NoBenchmark {
+		t.Error("NoBenchmark = false, want true")
+	}
+}
+
+// A benchmark without a quote is not the same as having no benchmark at all.
+func TestApplyIndexEstimate_MissingIndexQuote(t *testing.T) {
+	funds := map[string]*model.RealTimeFund{"020602": fundWithNAV(1.1185)}
+	metas := map[string]model.FundMeta{
+		"020602": indexMeta("020602", "2.H30269", 0.95, model.ConfidenceStrong),
+	}
+
+	if n := ApplyIndexEstimate(funds, metas, nil); n != 0 {
+		t.Fatalf("estimated = %d, want 0", n)
 	}
 	f := funds["020602"]
-	if f.Derived {
-		t.Error("Derived = true, want false for a consistent row")
-	}
-	if f.DailyChangePct != -1.272 {
-		t.Errorf("DailyChangePct = %v, want -1.272", f.DailyChangePct)
+	if f.HasEstimate || f.NoBenchmark {
+		t.Errorf("want neither estimate nor NoBenchmark, got %+v", f)
 	}
 }
 
-// Active funds have no benchmark anchor: a material disagreement between the
-// two upstream pairs is flagged instead of corrected.
-func TestApplyIndexAnchor_ActiveFundFlaggedUncertain(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"018300": fundWithChange(2.3774, 1.5684, 0.5775),
-	}
+func TestApplyIndexEstimate_UnavailableFundSkipped(t *testing.T) {
+	funds := map[string]*model.RealTimeFund{"020602": {Code: "020602"}}
 	metas := map[string]model.FundMeta{
-		"018300": {Code: "018300"},
+		"020602": indexMeta("020602", "2.H30269", 0.95, model.ConfidenceStrong),
 	}
 
-	if n := ApplyIndexAnchor(funds, metas, nil, DefaultAnchorTolerance); n != 0 {
-		t.Fatalf("adjusted = %d, want 0", n)
+	if n := ApplyIndexEstimate(funds, metas, indexQuotes("2.H30269", -1.37)); n != 0 {
+		t.Fatalf("estimated = %d, want 0", n)
 	}
-	if !funds["018300"].Uncertain {
-		t.Error("Uncertain = false, want true")
-	}
-	if funds["018300"].Derived {
-		t.Error("Derived = true, want false")
+	if funds["020602"].HasEstimate {
+		t.Error("unavailable fund must not receive an estimate")
 	}
 }
 
-// QDII funds carry a benchmark but must not be overridden: FX settlement and a
-// one-day NAV lag distort the index relationship.
-func TestApplyIndexAnchor_QDIIUntouched(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"012349": fundWithChange(-0.3594, 0.5515, -0.8333),
-	}
-	funds["012349"].Code = "012349"
-	metas := map[string]model.FundMeta{
-		"012349": {Code: "012349", IndexCode: "HSTECH", IndexSecID: "124.HSTECH", IndexWeight: 0.95, DeriveOK: false},
-	}
-	changes := map[string]float64{"124.HSTECH": -1.21}
-
-	if n := ApplyIndexAnchor(funds, metas, changes, DefaultAnchorTolerance); n != 0 {
-		t.Fatalf("adjusted = %d, want 0", n)
-	}
-	if f := funds["012349"]; f.Derived || f.Uncertain || f.DailyChangePct != -0.3594 {
-		t.Errorf("QDII row must stay untouched, got %+v", f)
-	}
-}
-
-// When the index quote request fails there is nothing to anchor against.
-func TestApplyIndexAnchor_MissingIndexQuote(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"020602": fundWithChange(0.0341, 1.1185, -1.3633),
-	}
-	metas := map[string]model.FundMeta{
-		"020602": indexMeta("020602", "2.H30269", 0.95),
-	}
-
-	if n := ApplyIndexAnchor(funds, metas, nil, DefaultAnchorTolerance); n != 0 {
-		t.Fatalf("adjusted = %d, want 0", n)
-	}
-	if funds["020602"].Derived {
-		t.Error("Derived = true, want false without an index quote")
-	}
-}
-
-func TestApplyIndexAnchor_UnavailableFundSkipped(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"020602": {Code: "020602", Available: false},
-	}
-	metas := map[string]model.FundMeta{
-		"020602": indexMeta("020602", "2.H30269", 0.95),
-	}
-	changes := map[string]float64{"2.H30269": -1.37}
-
-	if n := ApplyIndexAnchor(funds, metas, changes, DefaultAnchorTolerance); n != 0 {
-		t.Fatalf("adjusted = %d, want 0", n)
-	}
-	if funds["020602"].Derived {
-		t.Error("unavailable fund must not be adjusted")
-	}
-}
-
-func TestApplyIndexAnchor_WeightFallback(t *testing.T) {
-	funds := map[string]*model.RealTimeFund{
-		"020602": fundWithChange(0, 1.0, 0),
-	}
+func TestApplyIndexEstimate_WeightFallback(t *testing.T) {
+	funds := map[string]*model.RealTimeFund{"020602": fundWithNAV(1.0)}
 	// Zero weight must fall back to the 95% default instead of zeroing rows.
 	metas := map[string]model.FundMeta{
-		"020602": {Code: "020602", IndexCode: "H30269", IndexSecID: "2.H30269", DeriveOK: true},
+		"020602": {Code: "020602", IndexCode: "H30269", IndexSecID: "2.H30269", Confidence: model.ConfidenceStrong},
 	}
-	changes := map[string]float64{"2.H30269": -1.0}
 
-	ApplyIndexAnchor(funds, metas, changes, DefaultAnchorTolerance)
-	if want := -0.95; !approxEqual(funds["020602"].DailyChangePct, want, 0.0001) {
-		t.Errorf("DailyChangePct = %v, want %v (95%% default weight)", funds["020602"].DailyChangePct, want)
+	ApplyIndexEstimate(funds, metas, indexQuotes("2.H30269", -1.0))
+	if want := -0.95; !approxEqual(funds["020602"].EstChangePct, want, 0.0001) {
+		t.Errorf("EstChangePct = %v, want %v (95%% default weight)", funds["020602"].EstChangePct, want)
 	}
 }

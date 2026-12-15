@@ -19,32 +19,61 @@ type Fund struct {
 	AddedAt time.Time
 }
 
-// RealTimeFund is one fund's intraday estimate.
-//
-// Sina's fu_ payload carries two independent valuation pairs that are updated
-// on separate schedules:
-//
-//	pair 1: EstimatedNAV / DailyChangePct  (fund's own estimate)
-//	pair 2: index-based estimate (AltChangePct)
-//
-// Either pair can go stale while the market is open, so each value is
-// reconciled against the fund's benchmark index (see ApplyIndexAnchor) before
-// it is shown. Derived marks rows whose DailyChangePct was replaced by the
-// index-anchored estimate; Uncertain marks rows where the two upstream pairs
-// disagree and no index anchor was available to break the tie.
-type RealTimeFund struct {
-	Code           string
-	Name           string
-	EstimatedNAV   float64 // gsz
-	PreviousNAV    float64 // dwjz
-	NAVDate        string  // jzrq
-	DailyChangePct float64 // gszzl (already percent)
-	UpdateTime     string  // gztime
-	Available      bool    // false when real-time data not available
+// EstimateConfidence grades how much trust an intraday estimate deserves.
+type EstimateConfidence int
 
-	AltChangePct float64 // second valuation pair (fields 8/9), already percent
-	Derived      bool    // DailyChangePct replaced by the index-anchored estimate
-	Uncertain    bool    // upstream pairs disagree and no anchor was available
+const (
+	// ConfidenceNone means the fund has no usable benchmark index, so no
+	// intraday estimate can be produced at all.
+	ConfidenceNone EstimateConfidence = iota
+	// ConfidenceStrong is a domestic equity index fund whose NAV tracks its
+	// benchmark almost one-to-one.
+	ConfidenceStrong
+	// ConfidenceWeak is a QDII or commodity fund: FX settlement, NAV lag and
+	// tracking error make the index move only a loose proxy.
+	ConfidenceWeak
+)
+
+// IndexQuote is one benchmark index's intraday move.
+type IndexQuote struct {
+	Name   string
+	Change float64 // percent
+	At     time.Time
+}
+
+// RealTimeFund is one fund's latest confirmed NAV plus an optional intraday
+// estimate.
+//
+// Public fund intraday valuations were withdrawn industry-wide, so the only
+// authoritative number is the previous trading day's NAV (UnitNAV). The
+// intraday part is derived from the benchmark index:
+//
+//	EstChangePct = IndexChangePct × benchmark weight
+//	EstNAV       = UnitNAV × (1 + EstChangePct/100)
+//
+// HasEstimate stays false when the fund has no benchmark (NoBenchmark) or when
+// no index quote could be obtained; in that case only the confirmed NAV and
+// its own daily change are meaningful.
+type RealTimeFund struct {
+	Code      string
+	Name      string
+	Available bool // false when the confirmed NAV could not be fetched
+
+	UnitNAV        float64 // 单位净值 (T-1)
+	AccumulatedNAV float64 // 累计净值 (T-1)
+	PrevChangePct  float64 // T-1 日涨跌%
+	NAVDate        string  // 净值日期
+
+	// Intraday estimate. Meaningful only when HasEstimate is true.
+	HasEstimate    bool
+	NoBenchmark    bool // active fund: no benchmark index to derive from
+	Confidence     EstimateConfidence
+	IndexName      string
+	IndexChangePct float64
+	EstChangePct   float64
+	EstNAV         float64
+	IndexTime      string // 指数行情时间
+	IndexStale     bool   // 指数快照已超过新鲜期
 }
 
 // FundMeta describes how a fund tracks its benchmark index.
@@ -54,8 +83,5 @@ type FundMeta struct {
 	IndexCode   string  // benchmark index code, e.g. "H30269"; empty for active funds
 	IndexSecID  string  // East Money secid, e.g. "2.H30269"
 	IndexWeight float64 // benchmark weight of the index, e.g. 0.95
-	// DeriveOK reports whether the index-anchored estimate is trustworthy
-	// enough to replace the upstream value. QDII and commodity funds are
-	// excluded because FX settlement and NAV lag distort the relationship.
-	DeriveOK bool
+	Confidence  EstimateConfidence
 }
