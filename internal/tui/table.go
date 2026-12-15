@@ -100,7 +100,7 @@ func RenderAssetTable(rows []AssetRow, trendHistory map[string][]float64, cursor
 			padRight(updatedCell(r), updatedW)
 
 		if i == cursor {
-			row = CursorStyle.Render(row)
+			row = applyCursor(row)
 		}
 		sb.WriteString(row + "\n")
 	}

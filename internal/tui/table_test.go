@@ -150,3 +150,63 @@ func TestRenderAssetTableMarksFundWithoutBenchmark(t *testing.T) {
 		t.Fatalf("expected the NAV date in the Updated column, got:\n%s", out)
 	}
 }
+
+// A styled cell ends with a reset that would also cancel the row highlight,
+// leaving only the leading plain text highlighted.
+func TestReassertReverseKeepsHighlightAcrossStyledCells(t *testing.T) {
+	row := "plain \x1b[38;5;35m+1.50%" + ansiReset + " tail"
+	want := "plain \x1b[38;5;35m+1.50%" + ansiReset + ansiReverse + " tail"
+	if got := reassertReverse(row); got != want {
+		t.Fatalf("reassertReverse = %q, want %q", got, want)
+	}
+}
+
+func TestReassertReverseCoversEveryReset(t *testing.T) {
+	got := reassertReverse("a" + ansiReset + "b" + ansiReset + "c")
+	for idx := 0; ; {
+		i := strings.Index(got[idx:], ansiReset)
+		if i < 0 {
+			break
+		}
+		pos := idx + i + len(ansiReset)
+		if !strings.HasPrefix(got[pos:], ansiReverse) {
+			t.Fatalf("reset at %d is not followed by reverse: %q", pos, got)
+		}
+		idx = pos
+	}
+}
+
+func TestReassertReverseLeavesPlainRowsAlone(t *testing.T) {
+	if got := reassertReverse("no ansi here"); got != "no ansi here" {
+		t.Errorf("plain row changed: %q", got)
+	}
+}
+
+// The cursor row must span the same width as the table, otherwise the
+// highlight stops short of the right edge.
+func TestRenderAssetTableRowsMatchTableWidth(t *testing.T) {
+	rows := []AssetRow{{
+		Kind:           model.AssetKindFund,
+		Code:           "011513",
+		Name:           "天弘中证新能源车C",
+		Available:      true,
+		Value:          0.8379,
+		NAVDate:        "2026-12-14",
+		HasEstimate:    true,
+		EstChangePct:   0.46,
+		IndexChangePct: 0.48,
+		IndexTime:      "2026-12-15 14:02:22",
+	}}
+
+	out := RenderAssetTable(rows, nil, 0, 0, 20, 160)
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected header, separator and one row, got:\n%s", out)
+	}
+
+	sepWidth := displayWidth(lines[1])
+	rowWidth := displayWidth(lines[2])
+	if rowWidth != sepWidth {
+		t.Errorf("row width %d != table width %d", rowWidth, sepWidth)
+	}
+}

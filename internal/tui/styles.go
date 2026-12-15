@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -65,6 +66,24 @@ var (
 	// DialogStyle wraps modal dialogs with a rounded border.
 	DialogStyle = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(cyan).Padding(2).Width(60)
 )
+
+// ANSI sequences needed to keep a row highlight alive across styled cells.
+const (
+	ansiReset   = "\x1b[0m"
+	ansiReverse = "\x1b[7m"
+)
+
+// applyCursor highlights a whole row. Cells carry their own color sequences
+// and each one ends with a reset that also cancels the row's reverse
+// attribute, which would leave the highlight covering only the leading plain
+// text. Reverse is therefore re-asserted after every inner reset.
+func applyCursor(row string) string {
+	return CursorStyle.Render(reassertReverse(row))
+}
+
+func reassertReverse(row string) string {
+	return strings.ReplaceAll(row, ansiReset, ansiReset+ansiReverse)
+}
 
 // ApplyChangeColorScheme configures gain/loss colors for all TUI and CLI renderers.
 func ApplyChangeColorScheme(scheme string) {

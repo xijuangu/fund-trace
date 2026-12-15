@@ -761,7 +761,7 @@ func (m *Model) settingsView() string {
 		if m.settingsEditing && i == m.settingsIdx {
 			row = row + "\n  > " + m.settingsEditInput.View()
 		} else if i == m.settingsIdx {
-			row = CursorStyle.Render(row)
+			row = applyCursor(row)
 		}
 		rows = append(rows, row)
 	}
@@ -1440,7 +1440,7 @@ func (m *Model) alertListView() string {
 			padRight(fmt.Sprintf("%+.1f%%", a.ThresholdPct), 10)
 
 		if i == m.alertListCursor {
-			row = CursorStyle.Render(row)
+			row = applyCursor(row)
 		}
 		sb.WriteString(row + "\n")
 	}

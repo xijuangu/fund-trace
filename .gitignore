@@ -8,6 +8,9 @@ fund-trace.log
 *.db-shm
 *.db-wal
 
+# Local config (copy config.yaml.example and edit)
+config.yaml
+
 # IDE
 .idea/
 .vscode/
